@@ -1,18 +1,62 @@
- import Anthropic from "@anthropic-ai/sdk";
+  import Anthropic from "@anthropic-ai/sdk";
+  import { z } from "zod";
+  import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 
-  const client = new Anthropic();
+  const anthropic = new Anthropic();
 
-  const res = await client.messages.create({
-    model: "claude-opus-5-5",
-    max_tokens: 1024,
-    output_config: { effort: "low" },
-    system: "Responda em português, em no máximo 3 frases.",
-    messages: [{ role: "user", content: "O que é um token em um LLM?" }],
-  });
 
-  if (res.stop_reason === "refusal") throw new Error("recusado");
-  for (const b of res.content) if (b.type === "text") console.log(b.text);
+// Opção 1: imagem codificada em base64
+const imageUrl = "https://platform.claude.com/docs/images/vision-example.jpg";
+const imageMediaType = "image/jpeg";
+const imageArrayBuffer = await (await fetch(imageUrl)).arrayBuffer();
+const imageData = Buffer.from(imageArrayBuffer).toString("base64");
 
-  const { input_tokens, output_tokens } = res.usage;
-  const custoUSD = (input_tokens * 4 + output_tokens * 20) / 1_000_000; // Opus 5.5: $4/$20 por 1M
-  console.log({ input_tokens, output_tokens, custoUSD, stop: res.stop_reason });
+const message = await anthropic.messages.create({
+  model: "claude-opus-5-5",
+  max_tokens: 1024,
+  messages: [
+    {
+      role: "user",
+      content: [
+        {
+          type: "image",
+          source: {
+            type: "base64",
+            media_type: imageMediaType,
+            data: imageData
+          }
+        },
+        {
+          type: "text",
+          text: "What is in the above image?"
+        }
+      ]
+    }
+  ]
+});
+console.log(message);
+
+// Opção 2: imagem referenciada por URL
+const messageFromUrl = await anthropic.messages.create({
+  model: "claude-opus-5-5",
+  max_tokens: 1024,
+  messages: [
+    {
+      role: "user",
+      content: [
+        {
+          type: "image",
+          source: {
+            type: "url",
+            url: "https://platform.claude.com/docs/images/vision-example.jpg"
+          }
+        },
+        {
+          type: "text",
+          text: "What is in the above image?"
+        }
+      ]
+    }
+  ]
+});
+console.log(messageFromUrl);
