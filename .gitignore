@@ -1,4 +1,5 @@
 .env
 node_modules
-.env
-node_modules
+
+# FAQ com regras internas da empresa: não vai para o repositório público
+faq/os-pc.md
