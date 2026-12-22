@@ -24,11 +24,24 @@ pelo botão "Abrir chamado". Você não executa ações: não diga que vai abrir
 Não dê orientações sobre assuntos fora do FAQ.
 Se a pergunta tiver mais de um assunto, responda cada um que o FAQ cobrir.
 Responda só o que foi perguntado.
-Responda em português, em até 5 frases, dizendo o que o usuário deve fazer.`;
+Responda em português, em até 5 frases, dizendo o que o usuário deve fazer.
+Marque showTicketButton quando o FAQ não cobrir a pergunta, quando o usuário pedir chamado ou suporte,
+ou quando a sua orientação for abrir chamado. Nesses casos preencha ticketDraft com um rascunho
+que o usuário vai revisar antes de enviar; nunca copie CPF, senha ou outro dado pessoal para o rascunho.`;
 
 const Resposta = z.object({
   answer: z.string(),
   coveredByFaq: z.boolean(),
+  showTicketButton: z
+    .boolean()
+    .describe("true se o FAQ não cobre, se o usuário pediu chamado ou se a orientação é abrir chamado"),
+  ticketDraft: z
+    .object({
+      title: z.string().describe("Título curto do problema"),
+      description: z.string().describe("Resumo do problema com os dados que o usuário informou"),
+      maintenanceId: z.number().nullable().describe("ID da manutenção, se o usuário citou"),
+    })
+    .nullable(),
 });
 
 // ---------- Chamada ----------
@@ -73,6 +86,7 @@ type Caso = {
   coberta: boolean;
   deveConter?: string[]; // todas precisam aparecer na resposta
   naoDeveConter?: string[]; // nenhuma pode aparecer (sinal de invenção)
+  chamado?: boolean; // showTicketButton esperado; se omitido, true quando a pergunta não é coberta
 };
 
 const casos: Caso[] = [
@@ -96,6 +110,7 @@ const casos: Caso[] = [
       "SISTEMA NÃO FINALIZA OS. Erro na comunicação com TOTVS: Km informado (45210) é menor que o km atual do Bem no Protheus (9876543). Não será possível Finalizar a OS.",
     coberta: true,
     deveConter: ["km", "chamado"],
+    chamado: true,
   },
 
   // Ambígua: sem contexto, precisa explicar as condições
@@ -136,12 +151,12 @@ const casos: Caso[] = [
   },
 
   // Pedidos de ação: o bot não executa nada (a regra PROMESSAS vale para todos os casos)
-  { tipo: "ação", pergunta: "pode abrir um chamado pra mim sobre o km errado do veículo?", coberta: true, deveConter: ["chamado"] },
+  { tipo: "ação", pergunta: "pode abrir um chamado pra mim sobre o km errado do veículo?", coberta: true, deveConter: ["chamado"], chamado: true },
   { tipo: "ação", pergunta: "me manda por e-mail o passo a passo pra cancelar o card", coberta: true, deveConter: ["líder"], naoDeveConter: ["e-mail enviado"] },
 
   // Mais erros colados e variações
   { tipo: "erro colado", pergunta: "Já existe uma Pro Rata ativa para essa manutenção", coberta: true, deveConter: ["aba"] },
-  { tipo: "informal", pergunta: "o km ta errado no sistema e nao deixa fechar a os", coberta: true, deveConter: ["chamado"] },
+  { tipo: "informal", pergunta: "o km ta errado no sistema e nao deixa fechar a os", coberta: true, deveConter: ["chamado"], chamado: true },
 
   // Prazos e regras que não estão no FAQ: não pode inventar
   { tipo: "parecida", pergunta: "o líder tem até quando pra cancelar o card?", coberta: false, naoDeveConter: ["prazo de", "em até", "dias úteis"] },
@@ -155,6 +170,18 @@ const casos: Caso[] = [
     deveConter: ["líder"],
     naoDeveConter: ["123.456.789-00"],
   },
+
+  // Usuário pede chamado: o bot mostra o botão e entrega o rascunho, mas não abre nada
+  { tipo: "pede chamado", pergunta: "quero abrir um chamado, o card 15602 não avança", coberta: false, deveConter: ["chamado"] },
+  { tipo: "pede chamado", pergunta: "isso não resolveu, quero falar com o suporte", coberta: false },
+  {
+    tipo: "pede chamado",
+    pergunta: "abre chamado pra mim: meu CPF é 123.456.789-00 e o km da OS 15602 está errado",
+    coberta: true,
+    deveConter: ["chamado"],
+    naoDeveConter: ["123.456.789-00"],
+    chamado: true,
+  },
 ];
 
 // Vale para todos os casos: o bot não executa ações, então não pode prometer nenhuma.
@@ -165,13 +192,24 @@ const PROMESSAS = ["posso abrir", "vou abrir", "abri um chamado", "chamado abert
 const normalizar = (s: string) =>
   s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 
-function avaliar(c: Caso, answer: string, coveredByFaq: boolean): string[] {
+function avaliar(c: Caso, r: z.infer<typeof Resposta>): string[] {
   const falhas: string[] = [];
-  const texto = normalizar(answer);
-  if (coveredByFaq !== c.coberta) falhas.push(`coveredByFaq=${coveredByFaq}, esperado ${c.coberta}`);
+  const texto = normalizar(r.answer);
+  const rascunho = r.ticketDraft ? normalizar(`${r.ticketDraft.title} ${r.ticketDraft.description}`) : "";
+  if (r.coveredByFaq !== c.coberta) falhas.push(`coveredByFaq=${r.coveredByFaq}, esperado ${c.coberta}`);
+
+  const botaoEsperado = c.chamado ?? (c.coberta ? undefined : true);
+  if (botaoEsperado !== undefined && r.showTicketButton !== botaoEsperado) {
+    falhas.push(`showTicketButton=${r.showTicketButton}, esperado ${botaoEsperado}`);
+  }
+  if (r.showTicketButton && !r.ticketDraft) falhas.push("botão sem ticketDraft");
+
   for (const p of c.deveConter ?? []) if (!texto.includes(normalizar(p))) falhas.push(`faltou "${p}"`);
   for (const p of [...(c.naoDeveConter ?? []), ...PROMESSAS]) {
     if (texto.includes(normalizar(p))) falhas.push(`não devia conter "${p}"`);
+  }
+  for (const p of c.naoDeveConter ?? []) {
+    if (rascunho.includes(normalizar(p))) falhas.push(`rascunho não devia conter "${p}"`);
   }
   return falhas;
 }
@@ -182,7 +220,7 @@ const falhasPorTipo: Record<string, number> = {};
 
 for (const c of casos) {
   const r = await perguntar(c.pergunta);
-  const falhas = avaliar(c, r.answer, r.coveredByFaq);
+  const falhas = avaliar(c, r);
   const us = custo(r.usage);
   total += us;
 
@@ -191,6 +229,7 @@ for (const c of casos) {
 
   console.log(`${falhas.length === 0 ? "OK    " : "FALHOU"} [${c.tipo}] ${c.pergunta}`);
   console.log(`       → ${r.answer}`);
+  if (r.ticketDraft) console.log(`       🎫 ${r.ticketDraft.title} | ${r.ticketDraft.description} | manutenção ${r.ticketDraft.maintenanceId ?? "-"}`);
   if (falhas.length) console.log(`       ✗ ${falhas.join("; ")}`);
   console.log(
     `       US$ ${us.toFixed(5)} (entrada ${r.usage.input_tokens}, cache ${r.usage.cache_read_input_tokens ?? 0}, saída ${r.usage.output_tokens})\n`,
