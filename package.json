@@ -4,7 +4,11 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "eval:claude": "tsx --env-file=.env assistent.ts",
+    "eval:nvidia": "PROVEDOR=nvidia tsx --env-file=.env assistent.ts",
+    "eval": "mkdir -p resultados && (npm run -s eval:claude; npm run -s eval:nvidia) 2>&1 | tee resultados/eval-$(date +%Y-%m-%d_%H%M).txt",
+    "chat": "tsx --env-file=.env chat.ts",
+    "chat:comparar": "tsx --env-file=.env chat.ts --comparar"
   },
   "keywords": [],
   "author": "",
@@ -12,6 +16,7 @@
   "type": "module",
   "dependencies": {
     "@anthropic-ai/sdk": "^1.23.0",
+    "openai": "^7.82.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
