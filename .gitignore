@@ -3,3 +3,6 @@ node_modules
 
 # FAQ com regras internas da empresa: não vai para o repositório público
 faq/os-pc.md
+
+# Saída dos evals: tem respostas baseadas no FAQ interno
+resultados/

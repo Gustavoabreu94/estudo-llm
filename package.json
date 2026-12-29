@@ -6,7 +6,7 @@
   "scripts": {
     "eval:claude": "tsx --env-file=.env assistent.ts",
     "eval:nvidia": "PROVEDOR=nvidia tsx --env-file=.env assistent.ts",
-    "eval": "npm run eval:claude && npm run eval:nvidia"
+    "eval": "mkdir -p resultados && (npm run -s eval:claude; npm run -s eval:nvidia) 2>&1 | tee resultados/eval-$(date +%Y-%m-%d_%H%M).txt"
   },
   "keywords": [],
   "author": "",
