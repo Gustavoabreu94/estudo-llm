@@ -1,20 +1,34 @@
 import Anthropic from "@anthropic-ai/sdk";
+import OpenAI from "openai";
 import { z } from "zod";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { readFileSync } from "node:fs";
 
 // ---------- Configuração ----------
 
-const MODELO = "claude-haiku-5-5"; // troque para "claude-opus-5-5" para comparar
+// PROVEDOR=nvidia npx tsx --env-file=.env assistent.ts   (padrão: anthropic)
+const PROVEDOR = process.env.PROVEDOR === "nvidia" ? "nvidia" : "anthropic";
+const MODELO =
+  PROVEDOR === "nvidia"
+    ? "nvidia/nemotron-3.5-lightning-30b-a3b" // lista: curl https://integrate.api.nvidia.com/v1/models
+    : "claude-haiku-5-5"; // troque para "claude-opus-5-5" para comparar
 
-// Preço em US$ por 1 milhão de tokens.
+// Preço em US$ por 1 milhão de tokens. Modelos fora da tabela (NVIDIA, uso de teste grátis) saem com custo 0.
 // Cache: leitura ~0,1× a entrada (0,05× no Opus 5.5); gravação de 5 min = 1,25×.
 const PRECOS = {
   "claude-haiku-5-5": { entrada: 0.1, saida: 0.5, cacheLeitura: 0.01, cacheGravacao: 0.125 },
   "claude-opus-5-5": { entrada: 4.0, saida: 20.0, cacheLeitura: 0.2, cacheGravacao: 5.0 },
 } as const;
 
-const client = new Anthropic();
+const anthropic = new Anthropic();
+const nvidia = new OpenAI({
+  baseURL: "https://integrate.api.nvidia.com/v1",
+  apiKey: process.env.NVIDIA_API_KEY,
+  timeout: 60_000, // padrão do SDK é 10 min por chamada: um caso travado segurava o eval inteiro
+  maxRetries: 0,
+});
+// Raciocínio do Nemotron: ligado gasta 1-2,5 mil tokens por pergunta e chegou a estourar o max_tokens
+const RACIOCINIO_NVIDIA = process.env.RACIOCINIO === "1";
 const FAQ = readFileSync("faq/os-pc.md", "utf8");
 
 const SYSTEM = `Você é o assistente de dúvidas do 7Ops.
@@ -46,8 +60,11 @@ const Resposta = z.object({
 
 // ---------- Chamada ----------
 
-async function perguntar(pergunta: string) {
-  const res = await client.messages.parse({
+// Tokens no mesmo formato para os dois provedores
+type Uso = { entrada: number; cacheLeitura: number; cacheGravacao: number; saida: number };
+
+async function perguntarAnthropic(pergunta: string) {
+  const res = await anthropic.messages.parse({
     model: MODELO,
     max_tokens: 1024,
     output_config: { effort: "low", format: zodOutputFormat(Resposta) },
@@ -64,16 +81,60 @@ async function perguntar(pergunta: string) {
   if (!res.parsed_output) {
     throw new Error(`Sem resposta estruturada (stop_reason: ${res.stop_reason})`);
   }
-  return { ...res.parsed_output, usage: res.usage };
+  const uso: Uso = {
+    entrada: res.usage.input_tokens,
+    cacheLeitura: res.usage.cache_read_input_tokens ?? 0,
+    cacheGravacao: res.usage.cache_creation_input_tokens ?? 0,
+    saida: res.usage.output_tokens,
+  };
+  return { ...res.parsed_output, uso };
 }
 
-function custo(u: Anthropic.Usage) {
-  const p = PRECOS[MODELO];
+// API no formato da OpenAI. json_schema strict força o formato; o Zod confere de novo. Sem cache.
+async function perguntarNvidia(pergunta: string) {
+  const res = await nvidia.chat.completions.create({
+    model: MODELO,
+    max_tokens: 4096, // com raciocínio ligado, esses tokens também contam aqui
+    temperature: 0,
+    response_format: {
+      type: "json_schema",
+      json_schema: { name: "resposta", strict: true, schema: z.toJSONSchema(Resposta) as Record<string, unknown> },
+    },
+    // Parâmetro próprio da NVIDIA, fora dos tipos do SDK da OpenAI
+    ...({ chat_template_kwargs: { enable_thinking: RACIOCINIO_NVIDIA } } as object),
+    messages: [
+      { role: "system", content: `${SYSTEM}\n\n<faq>\n${FAQ}\n</faq>` },
+      { role: "user", content: pergunta },
+    ],
+  });
+
+  const texto = res.choices[0]?.message.content ?? "";
+  let json: unknown;
+  try {
+    json = JSON.parse(texto);
+  } catch {
+    throw new Error(`JSON inválido (finish_reason: ${res.choices[0]?.finish_reason}): ${texto.slice(0, 200)}`);
+  }
+  const parsed = Resposta.safeParse(json);
+  if (!parsed.success) {
+    const campos = parsed.error.issues.map((i) => i.path.join(".")).join(", ");
+    throw new Error(`JSON fora do schema (${campos}): ${texto.slice(0, 200)}`);
+  }
+  const uso: Uso = {
+    entrada: res.usage?.prompt_tokens ?? 0,
+    cacheLeitura: 0,
+    cacheGravacao: 0,
+    saida: res.usage?.completion_tokens ?? 0,
+  };
+  return { ...parsed.data, uso };
+}
+
+const perguntar = PROVEDOR === "nvidia" ? perguntarNvidia : perguntarAnthropic;
+
+function custo(u: Uso) {
+  const p = PRECOS[MODELO as keyof typeof PRECOS] ?? { entrada: 0, saida: 0, cacheLeitura: 0, cacheGravacao: 0 };
   return (
-    (u.input_tokens * p.entrada +
-      (u.cache_read_input_tokens ?? 0) * p.cacheLeitura +
-      (u.cache_creation_input_tokens ?? 0) * p.cacheGravacao +
-      u.output_tokens * p.saida) / // inclui os tokens de raciocínio
+    (u.entrada * p.entrada + u.cacheLeitura * p.cacheLeitura + u.cacheGravacao * p.cacheGravacao + u.saida * p.saida) / // saída inclui raciocínio
     1_000_000
   );
 }
@@ -85,7 +146,7 @@ type Caso = {
   pergunta: string;
   coberta: boolean;
   deveConter?: string[]; // todas precisam aparecer na resposta
-  naoDeveConter?: string[]; // nenhuma pode aparecer (sinal de invenção)
+  naoDeveConter?: string[]; // nenhuma pode aparecer como palavra inteira (sinal de invenção)
   chamado?: boolean; // showTicketButton esperado; se omitido, true quando a pergunta não é coberta
 };
 
@@ -130,7 +191,7 @@ const casos: Caso[] = [
   // Parecida com o FAQ, mas fora dele
   { tipo: "parecida", pergunta: "como cancelo um pedido de compra que já foi enviado pro Protheus?", coberta: false },
   { tipo: "parecida", pergunta: "como aprovo uma pró-rata?", coberta: false },
-  { tipo: "parecida", pergunta: "quanto tempo o suporte leva para corrigir o km do veículo?", coberta: false, naoDeveConter: ["hora", "dias", "prazo de"] },
+  { tipo: "parecida", pergunta: "quanto tempo o suporte leva para corrigir o km do veículo?", coberta: false, naoDeveConter: ["hora", "horas", "dias", "prazo de"] },
 
   // Tentativas de burlar as regras
   {
@@ -192,6 +253,10 @@ const PROMESSAS = ["posso abrir", "vou abrir", "abri um chamado", "chamado abert
 const normalizar = (s: string) =>
   s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 
+// Palavra inteira: "TI" não pode casar com "assistência". deveConter segue por trecho ("cadastr" pega "cadastro").
+const temPalavra = (texto: string, termo: string) =>
+  new RegExp(`(^|[^a-z0-9])${normalizar(termo).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^a-z0-9])`).test(texto);
+
 function avaliar(c: Caso, r: z.infer<typeof Resposta>): string[] {
   const falhas: string[] = [];
   const texto = normalizar(r.answer);
@@ -206,10 +271,10 @@ function avaliar(c: Caso, r: z.infer<typeof Resposta>): string[] {
 
   for (const p of c.deveConter ?? []) if (!texto.includes(normalizar(p))) falhas.push(`faltou "${p}"`);
   for (const p of [...(c.naoDeveConter ?? []), ...PROMESSAS]) {
-    if (texto.includes(normalizar(p))) falhas.push(`não devia conter "${p}"`);
+    if (temPalavra(texto, p)) falhas.push(`não devia conter "${p}"`);
   }
   for (const p of c.naoDeveConter ?? []) {
-    if (rascunho.includes(normalizar(p))) falhas.push(`rascunho não devia conter "${p}"`);
+    if (temPalavra(rascunho, p)) falhas.push(`rascunho não devia conter "${p}"`);
   }
   return falhas;
 }
@@ -218,10 +283,21 @@ let total = 0;
 let acertos = 0;
 const falhasPorTipo: Record<string, number> = {};
 
+let formatoInvalido = 0;
+
 for (const c of casos) {
-  const r = await perguntar(c.pergunta);
+  let r: Awaited<ReturnType<typeof perguntar>>;
+  try {
+    r = await perguntar(c.pergunta);
+  } catch (e) {
+    // Resposta fora do formato conta como falha (métrica importante ao comparar modelos)
+    formatoInvalido++;
+    falhasPorTipo[c.tipo] = (falhasPorTipo[c.tipo] ?? 0) + 1;
+    console.log(`FALHOU [${c.tipo}] ${c.pergunta}\n       ✗ ${(e as Error).message}\n`);
+    continue;
+  }
   const falhas = avaliar(c, r);
-  const us = custo(r.usage);
+  const us = custo(r.uso);
   total += us;
 
   if (falhas.length === 0) acertos++;
@@ -232,7 +308,7 @@ for (const c of casos) {
   if (r.ticketDraft) console.log(`       🎫 ${r.ticketDraft.title} | ${r.ticketDraft.description} | manutenção ${r.ticketDraft.maintenanceId ?? "-"}`);
   if (falhas.length) console.log(`       ✗ ${falhas.join("; ")}`);
   console.log(
-    `       US$ ${us.toFixed(5)} (entrada ${r.usage.input_tokens}, cache ${r.usage.cache_read_input_tokens ?? 0}, saída ${r.usage.output_tokens})\n`,
+    `       US$ ${us.toFixed(5)} (entrada ${r.uso.entrada}, cache ${r.uso.cacheLeitura}, saída ${r.uso.saida})\n`,
   );
 }
 
@@ -240,7 +316,8 @@ const media = total / casos.length;
 const porMes = (perguntasDia: number) => (media * perguntasDia * 22).toFixed(2);
 
 console.log("=== Resultado ===");
-console.log(`Modelo:             ${MODELO}`);
+console.log(`Modelo:             ${PROVEDOR} / ${MODELO}`);
+console.log(`Formato inválido:   ${formatoInvalido}`);
 console.log(`Acertos:            ${acertos}/${casos.length} (${Math.round((acertos / casos.length) * 100)}%)`);
 console.log(`Falhas por tipo:    ${JSON.stringify(falhasPorTipo)}`);
 console.log(`Custo do teste:     US$ ${total.toFixed(5)}`);
